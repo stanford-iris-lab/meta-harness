@@ -1,6 +1,6 @@
 """LLM abstraction for memory systems.
 
-Thin wrapper around litellm.completion with GPT-OSS harmony parsing.
+Thin wrapper around llm-provider with GPT-OSS harmony parsing and an on-disk response cache.
 """
 
 import hashlib
@@ -8,20 +8,11 @@ import json
 import logging
 import os
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Protocol
 
-from litellm import completion as litellm_completion
-from litellm import completion_cost, token_counter
+from llm_provider import LLM as ProviderLLM
 from openai_harmony import HarmonyEncodingName, Role, load_harmony_encoding
-from tenacity import (
-    retry,
-    retry_if_exception,
-    stop_after_attempt,
-    wait_exponential,
-    wait_random,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -29,26 +20,14 @@ CACHE_DIR = Path(
     os.path.expanduser(
         os.environ.get(
             "TEXT_CLASSIFICATION_LLM_CACHE_DIR",
-            "~/.cache/text-classification/litellm",
+            "~/.cache/text-classification/llm",
         )
     )
 )
-CACHE_VERSION = 1
-KNOWN_PROVIDER_PREFIXES = (
-    "anthropic/",
-    "azure/",
-    "bedrock/",
-    "cohere/",
-    "gemini/",
-    "groq/",
-    "ollama/",
-    "openai/",
-    "openrouter/",
-    "together_ai/",
-    "togethercomputer/",
-    "vertex_ai/",
-    "xai/",
-)
+CACHE_VERSION = 2
+
+# OpenAI models from these families accept only their default temperature.
+DEFAULT_TEMPERATURE_ONLY = ("gpt-5", "gpt-6")
 
 MAX_PROMPT_CHARS = 224_000
 
@@ -87,42 +66,16 @@ def parse_harmony_response(raw_content: str) -> str:
     return raw_content
 
 
-def _is_retryable(exc: Exception) -> bool:
-    status = (
-        getattr(exc, "status_code", None)
-        or getattr(exc, "code", None)
-        or getattr(exc, "status", None)
-    )
-    if status == 429:
-        return True
-    text = str(exc).lower()
-    return any(
-        token in text
-        for token in (
-            "429",
-            "rate limit",
-            "too many requests",
-            "retry in",
-            "timed out",
-            "timeout",
-        )
-    )
+def provider_route(model: str, api_base: str | None = None) -> str:
+    """Return the llm-provider route for a model name.
 
-
-def _extract_content(response: Any) -> str:
-    message = response.choices[0].message
-    content = getattr(message, "content", None)
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts = []
-        for item in content:
-            if isinstance(item, dict) and "text" in item:
-                parts.append(item["text"])
-            elif hasattr(item, "text"):
-                parts.append(item.text)
-        return "".join(parts)
-    return ""
+    A custom OpenAI-compatible endpoint is served through llm-provider's unmetered `local/` route,
+    and a leading `openai/` is dropped because llm-provider names OpenAI models without it.
+    """
+    if api_base:
+        os.environ["LOCAL_BASE_URL"] = api_base
+        return model if model.startswith("local/") else f"local/{model}"
+    return model.removeprefix("openai/")
 
 
 class LLMCallable(Protocol):
@@ -131,227 +84,83 @@ class LLMCallable(Protocol):
     def __call__(self, prompt: str) -> str: ...
 
 
-class ProviderLLM:
-    """Thin shim that provides the old provider interface on top of litellm."""
-
-    def __init__(
-        self,
-        model: str,
-        max_concurrent: int = 4,
-        api_key: str | None = None,
-        api_base: str | None = None,
-    ):
-        self.model = model
-        self.api_key = api_key
-        self.api_base = api_base
-        self.total_input_tokens = 0
-        self.total_output_tokens = 0
-        self.total_cost = 0.0
-        self._usage_lock = threading.Lock()
-        self._cache_lock = threading.Lock()
-        self._executor = ThreadPoolExecutor(max_workers=max_concurrent)
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
-
-    def __exit__(self, *exc):
-        self._executor.shutdown(wait=True)
-        return False
-
-    def _normalized_model(self) -> str:
-        if self.api_base and not self.model.startswith(KNOWN_PROVIDER_PREFIXES):
-            return f"openai/{self.model}"
-        return self.model
-
-    def _cache_path(
-        self, prompt: str, system_prompt: str | None, kwargs: dict[str, Any]
-    ) -> Path:
-        payload = {
-            "version": CACHE_VERSION,
-            "model": self._normalized_model(),
-            "api_base": self.api_base,
-            "system_prompt": system_prompt,
-            "prompt": prompt,
-            "kwargs": kwargs,
-        }
-        digest = hashlib.sha256(
-            json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
-        ).hexdigest()
-        return CACHE_DIR / f"{digest}.json"
-
-    def _load_cache(self, path: Path) -> dict[str, Any] | None:
-        if not path.exists():
-            return None
-        try:
-            return json.loads(path.read_text())
-        except (OSError, json.JSONDecodeError):
-            return None
-
-    def _save_cache(self, path: Path, payload: dict[str, Any]) -> None:
-        tmp = path.with_suffix(".tmp")
-        try:
-            with self._cache_lock:
-                tmp.write_text(json.dumps(payload))
-                tmp.replace(path)
-        except OSError:
-            pass
-
-    @retry(
-        retry=retry_if_exception(_is_retryable),
-        wait=wait_exponential(multiplier=2, min=2, max=32) + wait_random(1, 5),
-        stop=stop_after_attempt(6),
-        reraise=True,
-    )
-    def _call_completion(
-        self, prompt: str, system_prompt: str | None, kwargs: dict[str, Any]
-    ) -> dict[str, Any]:
-        messages = []
-        if system_prompt:
-            messages.append({"role": "system", "content": system_prompt})
-        messages.append({"role": "user", "content": prompt})
-
-        call_kwargs = dict(kwargs)
-        call_kwargs["timeout"] = 600.0
-        if self.api_base:
-            call_kwargs["base_url"] = self.api_base
-            call_kwargs.setdefault("api_key", self.api_key or "local")
-        elif self.api_key is not None:
-            call_kwargs["api_key"] = self.api_key
-
-        model = self._normalized_model()
-        response = litellm_completion(model=model, messages=messages, **call_kwargs)
-        content = _extract_content(response)
-
-        usage = getattr(response, "usage", None)
-        input_tokens = getattr(usage, "prompt_tokens", None)
-        output_tokens = getattr(usage, "completion_tokens", None)
-        if input_tokens is None:
-            try:
-                input_tokens = token_counter(model=model, messages=messages)
-            except Exception:
-                input_tokens = 0
-        if output_tokens is None:
-            try:
-                output_tokens = token_counter(model=model, text=content)
-            except Exception:
-                output_tokens = 0
-
-        if self.api_base:
-            cost = 0.0
-        else:
-            try:
-                cost = float(completion_cost(completion_response=response) or 0.0)
-            except Exception:
-                cost = 0.0
-
-        return {
-            "content": content,
-            "input_tokens": int(input_tokens or 0),
-            "output_tokens": int(output_tokens or 0),
-            "cost": cost,
-        }
-
-    def _generate_one(
-        self, prompt: str, system_prompt: str | None, kwargs: dict[str, Any]
-    ) -> str:
-        cache_path = self._cache_path(prompt, system_prompt, kwargs)
-        cached = self._load_cache(cache_path)
-        if cached is not None:
-            return cached["content"]
-
-        result = self._call_completion(prompt, system_prompt, kwargs)
-        self._save_cache(cache_path, result)
-
-        with self._usage_lock:
-            self.total_input_tokens += result["input_tokens"]
-            self.total_output_tokens += result["output_tokens"]
-            self.total_cost += result["cost"]
-
-        return result["content"]
-
-    def generate(self, prompts, system_prompt: str | None = None, **kwargs):
-        if isinstance(prompts, str):
-            return [[self._generate_one(prompts, system_prompt, kwargs)]]
-
-        prompts = list(prompts)
-        if not prompts:
-            return []
-
-        results = [None] * len(prompts)
-        futures = {
-            self._executor.submit(
-                self._generate_one, prompt, system_prompt, kwargs
-            ): idx
-            for idx, prompt in enumerate(prompts)
-        }
-        for future in as_completed(futures):
-            idx = futures[future]
-            results[idx] = future.result()
-        return [[content] for content in results]
-
-
 class LLM:
-    """LLM caller backed by litellm. Handles caching, batching, retries."""
+    """LLM caller backed by llm-provider, which handles retries, spend caps and its call ledger.
+
+    Responses are cached on disk by model, prompt and sampling settings. Each thread gets its own
+    llm-provider client, so calls from a thread pool keep exact token counts.
+    """
 
     def __init__(
         self,
-        model: str = "openrouter/openai/gpt-oss-120b",
-        api_key: str | None = None,
+        model: str = "gemini/gemini-3.5-flash-lite",
         api_base: str | None = None,
         temperature: float | None = None,
-        max_tokens: int = 16384,
+        max_tokens: int | None = None,
         max_workers: int = 32,
     ):
         self.model = model
+        self.api_base = api_base
+        self.route = provider_route(model, api_base)
         self.is_gpt_oss = "gpt-oss" in model.lower()
+        self.max_workers = max_workers
 
-        if temperature is not None:
-            self.temperature = temperature
-        elif "gpt-5" in model or self.is_gpt_oss:
-            self.temperature = 1.0
+        self._model_kwargs: dict[str, Any] = {}
+        if self.route.startswith(DEFAULT_TEMPERATURE_ONLY):
+            self.temperature = None
+            if temperature not in (None, 1.0):
+                logger.info(
+                    "%s accepts only its default temperature; ignoring %s",
+                    model,
+                    temperature,
+                )
         else:
-            self.temperature = 0.0
+            if temperature is None:
+                temperature = 1.0 if self.is_gpt_oss else 0.0
+            self.temperature = temperature
+            self._model_kwargs["temperature"] = temperature
 
-        if api_base is not None and not self.is_gpt_oss and max_tokens > 4096:
-            max_tokens = 4096
+        # A hosted model uses llm-provider's per-model default; a local server needs an explicit limit.
+        if max_tokens is None and api_base is not None:
+            max_tokens = 16384 if self.is_gpt_oss else 4096
         self.max_tokens = max_tokens
-
-        self._model_kwargs: dict[str, Any] = {
-            "temperature": self.temperature,
-            "max_tokens": self.max_tokens,
-        }
+        if max_tokens is not None:
+            self._model_kwargs["max_tokens"] = max_tokens
 
         self._system_prompt = "Reasoning: medium" if self.is_gpt_oss else None
 
-        if api_base is None and max_workers > 4:
-            max_workers = 4
-        self._provider = ProviderLLM(
-            model=model,
-            max_concurrent=max_workers,
-            api_key=api_key,
-            api_base=api_base,
-        )
-
-        self._usage_lock = threading.Lock()
+        self._thread = threading.local()
+        self._providers: list[ProviderLLM] = []
+        self._lock = threading.Lock()
         self.total_calls = 0
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
     def __enter__(self):
         return self
 
     def __exit__(self, *exc):
-        if hasattr(self._provider, "__exit__"):
-            self._provider.__exit__(*exc)
         return False
+
+    def _provider(self) -> ProviderLLM:
+        provider = getattr(self._thread, "provider", None)
+        if provider is None:
+            provider = ProviderLLM(self.route, max_concurrent=self.max_workers)
+            self._thread.provider = provider
+            with self._lock:
+                self._providers.append(provider)
+        return provider
 
     @property
     def total_input_tokens(self):
-        return self._provider.total_input_tokens
+        return sum(p.total_input_tokens for p in self._providers)
 
     @property
     def total_output_tokens(self):
-        return self._provider.total_output_tokens
+        return sum(p.total_output_tokens for p in self._providers)
 
     @property
     def total_cost(self):
-        return self._provider.total_cost
+        return sum(p.total_cost for p in self._providers)
 
     def _truncate(self, prompt: str) -> str:
         if len(prompt) > MAX_PROMPT_CHARS:
@@ -366,29 +175,59 @@ class LLM:
             )
         return prompt
 
+    def _cache_path(self, prompt: str) -> Path:
+        payload = {
+            "version": CACHE_VERSION,
+            "route": self.route,
+            "api_base": self.api_base,
+            "system_prompt": self._system_prompt,
+            "prompt": prompt,
+            "kwargs": self._model_kwargs,
+        }
+        digest = hashlib.sha256(
+            json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()
+        return CACHE_DIR / f"{digest}.json"
+
+    def _load_cache(self, path: Path) -> str | None:
+        try:
+            return json.loads(path.read_text())["content"]
+        except (OSError, json.JSONDecodeError, KeyError):
+            return None
+
+    def _save_cache(self, path: Path, content: str) -> None:
+        tmp = path.with_suffix(f".{threading.get_ident()}.tmp")
+        try:
+            tmp.write_text(json.dumps({"content": content}))
+            tmp.replace(path)
+        except OSError:
+            pass
+
+    def _finish(self, content: str) -> str:
+        return parse_harmony_response(content) if self.is_gpt_oss else content
+
     def __call__(self, prompt: str) -> str:
-        """Single prompt call."""
+        """Single prompt call. Safe to call from several threads."""
         prompt = self._truncate(prompt)
-
-        results = self._provider.generate(
-            prompt, system_prompt=self._system_prompt, **self._model_kwargs
-        )
-        content = results[0][0]
-
-        with self._usage_lock:
+        with self._lock:
             self.total_calls += 1
 
-        if self.is_gpt_oss:
-            content = parse_harmony_response(content)
-        return content
+        path = self._cache_path(prompt)
+        content = self._load_cache(path)
+        if content is None:
+            messages = []
+            if self._system_prompt:
+                messages.append({"role": "system", "content": self._system_prompt})
+            messages.append({"role": "user", "content": prompt})
+            content = self._provider().chat(messages, silent=True, **self._model_kwargs)
+            self._save_cache(path, content)
+        return self._finish(content)
 
     def get_usage(self) -> dict[str, Any]:
-        """Return token usage stats and estimated cost."""
-        with self._usage_lock:
-            calls = self.total_calls
+        """Return token usage stats and cost as billed through llm-provider."""
         return {
             "model": self.model,
-            "calls": calls,
+            "calls": self.total_calls,
             "input_tokens": self.total_input_tokens,
             "output_tokens": self.total_output_tokens,
             "total_tokens": self.total_input_tokens + self.total_output_tokens,
@@ -397,11 +236,12 @@ class LLM:
 
     def reset_usage(self):
         """Reset token counters."""
-        with self._usage_lock:
+        with self._lock:
             self.total_calls = 0
-        self._provider.total_input_tokens = 0
-        self._provider.total_output_tokens = 0
-        self._provider.total_cost = 0.0
+            for provider in self._providers:
+                provider.total_input_tokens = 0
+                provider.total_output_tokens = 0
+                provider.total_cost = 0.0
 
     def batch(self, prompts: list[str]) -> list[str]:
         """Parallel batch call. Returns results in same order as prompts."""
@@ -409,17 +249,23 @@ class LLM:
             return []
 
         prompts = [self._truncate(p) for p in prompts]
-        results = self._provider.generate(
-            prompts, system_prompt=self._system_prompt, **self._model_kwargs
-        )
-        contents = [r[0] for r in results]
-
-        with self._usage_lock:
+        with self._lock:
             self.total_calls += len(prompts)
 
-        if self.is_gpt_oss:
-            contents = [parse_harmony_response(c) for c in contents]
-        return contents
+        paths = [self._cache_path(p) for p in prompts]
+        contents = [self._load_cache(path) for path in paths]
+        missing = [i for i, content in enumerate(contents) if content is None]
+        if missing:
+            results = self._provider().generate(
+                [prompts[i] for i in missing],
+                system_prompt=self._system_prompt,
+                silent=True,
+                **self._model_kwargs,
+            )
+            for i, result in zip(missing, results):
+                contents[i] = result[0]
+                self._save_cache(paths[i], result[0])
+        return [self._finish(c) for c in contents]
 
 
 def make_local_llm(

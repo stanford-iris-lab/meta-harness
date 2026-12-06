@@ -21,18 +21,18 @@ Run one memory system on one dataset:
 
 ```bash
 RUN=logs/manual
-OUT="$RUN/Symptom2Disease/fewshot_all/gpt-oss-120b"
+OUT="$RUN/Symptom2Disease/fewshot_all/gemini-3.5-flash-lite"
 mkdir -p "$OUT"
 PYTHONPATH=.. uv run python -m text_classification.inner_loop \
   --memory fewshot_all \
   --dataset Symptom2Disease \
-  --model openrouter/openai/gpt-oss-120b \
+  --model gemini/gemini-3.5-flash-lite \
   --val-output "$OUT/val.json" \
   --save-memory "$OUT/memory.json"
 uv run python benchmark.py --logs-dir "$RUN" --results
 ```
 
-By default this uses the model in `config.yaml` (`openrouter/openai/gpt-oss-120b`). To target another provider or any OpenAI-compatible endpoint, override `--model` and optionally `--api-base`.
+By default this uses the model in `config.yaml` (`gemini/gemini-3.5-flash-lite`). Model calls go through [llm-provider](https://github.com/yoonholee/llm-provider), so `--model` takes its route names, such as `gpt-6-luna`, `gemini/...`, `anthropic/...` or `together_ai/...`. To target any OpenAI-compatible endpoint, pass its model name with `--api-base`.
 
 Print the benchmark summary:
 
@@ -65,7 +65,13 @@ PYTHONPATH=.. uv run python -m unittest discover -s tests -v
 
 ## Runtime And Cost
 
-The release default uses OpenRouter (`openrouter/openai/gpt-oss-120b`). If you want a different provider or your own OpenAI-compatible endpoint, pass `--model` and optionally `--api-base`, or change `config.yaml`. The paper experiments used a local `vllm` deployment of `gpt-oss-120b`, MXFP4 quantized, with `max-model-len=32768`. API-backed runs may perform differently from that setup.
+The release default is a hosted Gemini model, read from `GEMINI_API_KEY`. The paper experiments used a local `vllm` deployment of `gpt-oss-120b`, MXFP4 quantized, with `max-model-len=32768`. To match that setup, serve the model yourself and pass `--model gpt-oss-120b --api-base http://HOST:PORT/v1`. Hosted runs may perform differently from that setup.
+
+llm-provider records every call in a local ledger and enforces spend caps. It refuses a key that has no daily cap in `~/.config/llm-provider/caps.toml` unless the run has a cap, so either add the key there or tag the run and give it a cap:
+
+```bash
+export LLM_RUN=text-classification-search LLM_RUN_CAP_USD=25
+```
 
 ## Release Notes
 

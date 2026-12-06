@@ -20,8 +20,9 @@ inner_loop:
 
 # Models to test
 models:
-  - model: openrouter/openai/gpt-oss-120b
-  # To use a custom OpenAI-compatible endpoint instead, switch to e.g.:
+  - model: gemini/gemini-3.5-flash-lite
+  # Names are llm-provider routes, e.g. gpt-6-luna, anthropic/..., together_ai/...
+  # To use a custom OpenAI-compatible endpoint instead (the paper served gpt-oss-120b this way), switch to e.g.:
   # - model: gpt-oss-120b
   #   api_base: https://your-api-host/v1
 

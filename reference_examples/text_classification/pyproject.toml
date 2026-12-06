@@ -4,9 +4,8 @@ version = "0.1.0"
 requires-python = ">=3.11"
 dependencies = [
     "datasets",
-    "litellm==1.84.10",
+    "llm-provider @ git+https://github.com/yoonholee/llm-provider",
     "openai-harmony",
-    "tenacity>=8",
     "tqdm",
 ]
 
