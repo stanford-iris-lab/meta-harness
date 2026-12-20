@@ -957,11 +957,36 @@ def main():
         help="Max concurrent trials (default: 50)",
     )
     parser.add_argument(
+        "--tb41",
+        action="store_true",
+        help="Run on Terminal-Bench 4.1 (66 tasks) seeded with 8 open-source harnesses",
+    )
+    parser.add_argument(
         "--validate-agent",
         metavar="MODULE:CLASS",
         help=argparse.SUPPRESS,
     )
     args = parser.parse_args()
+
+    if args.tb41:
+        global BASELINES, BASELINE_AGENT_NAME, N_EVAL_TASKS, SMOKE_TEST_TASK, MODEL
+        os.environ.setdefault("HARBOR_DATASET", "terminal-bench/terminal-bench@latest")
+        os.environ.setdefault("HARBOR_ENVIRONMENT", "modal")
+        MODEL = os.environ.get("HARBOR_MODEL", "openai/gpt-6.2-sol")
+        os.environ["HARBOR_MODEL"] = MODEL
+        N_EVAL_TASKS = 66
+        SMOKE_TEST_TASK = "terminal-bench/fp8-rmsnorm-gemm"
+        BASELINES = [
+            ("mini-swe-agent", "mini-swe-agent"),
+            ("terminus-2", "terminus-2"),
+            ("pi", "pi"),
+            ("kira-baseline", "agents.baseline_kira:AgentHarness"),
+            ("openhands", "openhands"),
+            ("opencode-v2", "opencode-v2"),
+            ("swe-agent", "swe-agent"),
+            ("codex", "codex"),
+        ]
+        BASELINE_AGENT_NAME = BASELINES[0][0]
 
     if args.validate_agent:
         try:
