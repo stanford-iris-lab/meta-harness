@@ -417,7 +417,9 @@ def update_evolution_summary(
                 "per_task": {k: round(v, 3) for k, v in per_task.items()},
                 "hypothesis": c.get("hypothesis", ""),
                 "changes": c.get("changes", ""),
-                "delta": round(avg - previous_best, 3) if previous_best else None,
+                "delta": round(avg - previous_best, 3)
+                if previous_best is not None
+                else None,
                 "outcome": f"{avg:.1%} ({avg - previous_best:+.1%})"
                 if avg > 0
                 else "failed",
@@ -520,8 +522,15 @@ def smoke_test(name, import_path, timeout=1800):
         return False
 
     data = json.loads(result_file.read_text())
-    n_errors = data.get("stats", {}).get("n_errors", 0)
-    if n_errors > 0:
+    stats = data.get("stats", {})
+    n_errors = stats.get("n_errored_trials", stats.get("n_errors", 0))
+    if n_errors == 0 and isinstance(stats.get("evals"), dict):
+        n_errors = sum(
+            ev.get("n_errors", 0)
+            for ev in stats["evals"].values()
+            if isinstance(ev, dict)
+        )
+    if n_errors > 0 or stats.get("n_completed_trials", 1) == 0:
         print(
             f"  {_red('smoke FAIL')}: {name} ({n_errors} errors, {_elapsed(elapsed)})"
         )
@@ -870,7 +879,8 @@ def run_evolve(args):
     print(f"\n{_ts()} {_bold('Phase Final: 5-trial eval for frontier agents')}")
     frontier = json.loads(FRONTIER_VAL.read_text()) if FRONTIER_VAL.exists() else {}
     best_agent = frontier.get("_best", {}).get("agent")
-    if best_agent and best_agent != BASELINE_AGENT_NAME:
+    baseline_names = {name for name, _ in BASELINES}
+    if best_agent and best_agent not in baseline_names and EVOLUTION_SUMMARY.exists():
         import_path = None
         for line in EVOLUTION_SUMMARY.read_text().strip().split("\n"):
             if not line.strip():

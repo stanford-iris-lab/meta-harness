@@ -186,7 +186,7 @@ class ProviderLLM:
             return None
 
     def _save_cache(self, path: Path, payload: dict[str, Any]) -> None:
-        tmp = path.with_suffix(".tmp")
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         try:
             with self._cache_lock:
                 tmp.write_text(json.dumps(payload))
@@ -217,6 +217,11 @@ class ProviderLLM:
             call_kwargs["api_key"] = self.api_key
 
         model = self._normalized_model()
+        if model.startswith("openai/") and "max_tokens" in call_kwargs:
+            call_kwargs.setdefault(
+                "max_completion_tokens", call_kwargs.pop("max_tokens")
+            )
+        call_kwargs.setdefault("drop_params", True)
         response = litellm_completion(model=model, messages=messages, **call_kwargs)
         content = _extract_content(response)
 

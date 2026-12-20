@@ -713,7 +713,7 @@ class AgentHarness(Terminus2):
                 chat._cumulative_cost += tool_response.usage.cost_usd
 
         except ContextLengthExceededError:
-            if not self._enable_summarize:
+            if not getattr(self, "_enable_summarize", True):
                 self.logger.debug("Context length exceeded and summarization is OFF.")
                 raise
 
@@ -878,7 +878,7 @@ class AgentHarness(Terminus2):
                 self.logger.debug("Session has ended, breaking out of agent loop")
                 return
 
-            if original_instruction and self._enable_summarize:
+            if original_instruction and getattr(self, "_enable_summarize", True):
                 proactive_summary_result = await self._with_block_timeout(
                     self._check_proactive_summarization(
                         chat,

@@ -196,8 +196,12 @@ def validate_candidates(candidates):
         name = c["name"]
         result = run_cmd(
             [
+                "env",
+                f"PYTHONPATH={EVOLVE_DIR.parent}",
                 "uv",
                 "run",
+                "--project",
+                str(EVOLVE_DIR),
                 "python",
                 "-c",
                 f"from text_classification.agents.{name} import *; print('OK')",
@@ -236,7 +240,9 @@ def update_evolution_summary(
                 "avg_val": round(avg_val, 1),
                 "axis": c.get("axis", "?"),
                 "hypothesis": c.get("hypothesis", ""),
-                "delta": round(avg_val - previous_best, 1) if previous_best else None,
+                "delta": round(avg_val - previous_best, 1)
+                if previous_best is not None
+                else None,
                 "outcome": f"{avg_val:.1f}% ({avg_val - previous_best:+.1f})"
                 if avg_val > 0
                 else "failed",
