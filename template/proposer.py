@@ -188,6 +188,81 @@ class CodexProposer:
         )
 
 
+class OpenCodeProposer:
+    """Runs OpenCode CLI (`opencode run`) supporting 75+ providers including Ollama and DeepSeek."""
+
+    backend = "opencode"
+
+    def __init__(
+        self,
+        model: str | None = None,
+        extra_args: list[str] | None = None,
+    ) -> None:
+        self.model = model
+        self.extra_args = list(extra_args or [])
+
+    def build_command(self, prompt: str) -> list[str]:
+        cmd = ["opencode", "run"]
+        if self.model:
+            cmd.extend(["-m", self.model])
+        cmd.extend(self.extra_args)
+        cmd.append(prompt)
+        return cmd
+
+    def run(
+        self,
+        prompt: str,
+        cwd: Path,
+        log_dir: Path,
+        timeout_seconds: int = 600,
+    ) -> ProposerResult:
+        return _run_subprocess(
+            backend=self.backend,
+            command=self.build_command(prompt),
+            cwd=cwd,
+            log_dir=log_dir,
+            prompt=prompt,
+            timeout_seconds=timeout_seconds,
+        )
+
+
+class GeminiProposer:
+    """Runs Gemini CLI (`gemini -p`) in non-interactive mode."""
+
+    backend = "gemini"
+
+    def __init__(
+        self,
+        model: str | None = None,
+        extra_args: list[str] | None = None,
+    ) -> None:
+        self.model = model
+        self.extra_args = list(extra_args or [])
+
+    def build_command(self, prompt: str) -> list[str]:
+        cmd = ["gemini", "-p", prompt]
+        if self.model:
+            cmd.extend(["-m", self.model])
+        cmd.extend(self.extra_args)
+        return cmd
+
+    def run(
+        self,
+        prompt: str,
+        cwd: Path,
+        log_dir: Path,
+        timeout_seconds: int = 600,
+    ) -> ProposerResult:
+        return _run_subprocess(
+            backend=self.backend,
+            command=self.build_command(prompt),
+            cwd=cwd,
+            log_dir=log_dir,
+            prompt=prompt,
+            timeout_seconds=timeout_seconds,
+        )
+
+
 class CommandProposer:
     """Runs any custom CLI proposer.
 
@@ -323,6 +398,10 @@ def make_proposer(
         return ClaudeProposer(model=model, extra_args=extra_args)
     if backend == "codex":
         return CodexProposer(model=model, extra_args=extra_args)
+    if backend == "opencode":
+        return OpenCodeProposer(model=model, extra_args=extra_args)
+    if backend == "gemini":
+        return GeminiProposer(model=model, extra_args=extra_args)
     if backend == "command":
         if not command_template:
             raise ValueError("--proposer-cmd is required when --proposer=command")

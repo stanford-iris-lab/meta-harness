@@ -197,7 +197,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Minimal Meta-Harness optimization loop.")
     parser.add_argument("--work-dir", type=Path, default=Path("runs/demo"))
     parser.add_argument("--iterations", type=int, default=2)
-    parser.add_argument("--proposer", choices=["mock", "claude", "codex", "command"], default="mock")
+    parser.add_argument(
+        "--proposer",
+        choices=["mock", "claude", "codex", "opencode", "gemini", "command"],
+        default="mock",
+    )
     parser.add_argument("--model", default=None)
     parser.add_argument("--proposer-cmd", default=None, help="Command template for --proposer=command")
     parser.add_argument("--timeout-seconds", type=int, default=600)

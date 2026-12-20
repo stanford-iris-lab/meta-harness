@@ -17,13 +17,15 @@ from proposer import (  # noqa: E402
     ClaudeProposer,
     CodexProposer,
     CommandProposer,
+    GeminiProposer,
     MockProposer,
+    OpenCodeProposer,
     make_proposer,
 )
 
 
 class ProposerTests(unittest.TestCase):
-    def test_claude_and_codex_command_builders(self) -> None:
+    def test_builtin_proposer_command_builders(self) -> None:
         claude = ClaudeProposer(model="claude-opus-4-6")
         cmd = claude.build_command("hello")
         self.assertEqual(cmd[:3], ["claude", "-p", "hello"])
@@ -34,6 +36,18 @@ class ProposerTests(unittest.TestCase):
         ccmd = codex.build_command("hello", Path("/tmp/work"))
         self.assertEqual(ccmd[:4], ["codex", "exec", "--cd", "/tmp/work"])
         self.assertEqual(ccmd[-1], "hello")
+
+        opencode = OpenCodeProposer(model="ollama/qwen3:32b")
+        self.assertEqual(
+            opencode.build_command("hello"),
+            ["opencode", "run", "-m", "ollama/qwen3:32b", "hello"],
+        )
+
+        gemini = GeminiProposer(model="gemini-2.5-pro")
+        self.assertEqual(
+            gemini.build_command("hello"),
+            ["gemini", "-p", "hello", "-m", "gemini-2.5-pro"],
+        )
 
     def test_command_proposer_executes_and_logs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
