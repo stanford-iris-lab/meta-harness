@@ -13,6 +13,10 @@ jobs:
       - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: false
+      - name: Template offline tests
+        working-directory: template
+        run: |
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
       - name: Text classification offline tests
         working-directory: reference_examples/text_classification
         run: |
