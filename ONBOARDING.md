@@ -83,7 +83,7 @@ Keep final test results out of candidate generation and selection.
 Prevent leakage through both data splits and persistent state.
 For example, group related support conversations by customer.
 
-Define metric calculation, failure and timeout handling, and repeated trials when needed.
+Define metric calculation, repeated trials when needed, and a per-candidate hang/timeout policy (wall-clock budget, progress-stall detection, and process-group cleanup for hung candidate code).
 Select the final candidate before viewing test results.
 Without an untouched test set, label results as exploratory.
 
@@ -99,7 +99,7 @@ A proposed budget does not authorize spending or job launches.
 ### Experience and execution
 
 Locate useful existing traces and documents.
-Save candidate source, evaluation configuration, scores, and execution traces, including errors and costs when available.
+Save candidate source, evaluation configuration, scores, and execution traces, including errors, costs, and explicit timeout/stall markers with partial traces when a candidate is killed.
 Associate every result with the exact candidate that produced it.
 Start with ordinary files and directories.
 
