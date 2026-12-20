@@ -15,7 +15,7 @@ We may feature your work here.
 
 ## Contents
 
-- The reusable framework and onboarding flow for applying Meta-Harness to a new domain.
+- The reusable framework, [`ONBOARDING.md`](ONBOARDING.md) guide, and zero-dependency [`template/`](template/README.md) starter directory (with pluggable `claude`, `codex`, `command`, and `mock` proposer adapters).
 - Two paper reference experiments under `reference_examples/`:
   - [`reference_examples/text_classification/`](reference_examples/text_classification/README.md): memory-system search for text classification.
   - [`reference_examples/terminal_bench_2/`](reference_examples/terminal_bench_2/README.md): scaffold evolution for Terminal-Bench 2.0.
@@ -66,7 +66,9 @@ Use the subdir READMEs for setup details, expected runtime, and additional comma
 Start by pointing your coding assistant to [`ONBOARDING.md`](ONBOARDING.md) and having a conversation with it.
 The conversation should produce a `domain_spec.md` with an implementation and evaluation plan for your domain.
 
-The examples use Claude Code as the proposer agent. To use a different proposer agent, adapt the example `claude_wrapper.py` scripts in [`reference_examples/text_classification/claude_wrapper.py`](reference_examples/text_classification/claude_wrapper.py) or [`reference_examples/terminal_bench_2/claude_wrapper.py`](reference_examples/terminal_bench_2/claude_wrapper.py). The wrapper must log proposer interactions.
+Then copy [`template/`](template/README.md) for a minimal, zero-dependency `propose -> validate -> evaluate -> log -> update_frontier` loop.
+Its [`template/proposer.py`](template/proposer.py) adapter supports Claude Code (`--proposer claude`), Codex CLI (`--proposer codex`), any custom CLI (`--proposer command`), and an offline `--proposer mock` backend, with interaction logging and process-group timeout cleanup.
+The paper examples under `reference_examples/` use Claude Code via `claude_wrapper.py`.
 
 ## Release Note
 

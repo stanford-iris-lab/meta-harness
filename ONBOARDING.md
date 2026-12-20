@@ -120,6 +120,7 @@ Read any existing `domain_spec.md` before editing it and preserve unrelated cont
 Check that the spec includes the essentials above or marks them `unknown`.
 
 Keep the first implementation small.
+Start from [`template/`](template/README.md) for a zero-dependency `propose -> validate -> evaluate -> log -> update_frontier` skeleton with pluggable proposer backends (`claude`, `codex`, `command`, `mock`).
 For example, load a baseline and evaluate it on a small search subset, saving results and traces.
 After writing the spec, summarize outstanding decisions and stop.
 Implementation requires a separate request.

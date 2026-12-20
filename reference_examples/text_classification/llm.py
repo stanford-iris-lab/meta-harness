@@ -142,8 +142,15 @@ class ProviderLLM:
         api_base: str | None = None,
     ):
         self.model = model
-        self.api_key = api_key
+        env_base = os.environ.get("OPENAI_BASE_URL") or None
+        if api_base is None and env_base and (
+            model.startswith("openai/") or not model.startswith(KNOWN_PROVIDER_PREFIXES)
+        ):
+            api_base = env_base
         self.api_base = api_base
+        if api_key is None and self.api_base and not os.environ.get("OPENAI_API_KEY"):
+            api_key = "dummy"
+        self.api_key = api_key
         self.total_input_tokens = 0
         self.total_output_tokens = 0
         self.total_cost = 0.0
