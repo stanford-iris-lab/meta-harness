@@ -196,8 +196,12 @@ def validate_candidates(candidates):
         name = c["name"]
         result = run_cmd(
             [
+                "env",
+                f"PYTHONPATH={EVOLVE_DIR.parent}",
                 "uv",
                 "run",
+                "--project",
+                str(EVOLVE_DIR),
                 "python",
                 "-c",
                 f"from text_classification.agents.{name} import *; print('OK')",
@@ -219,14 +223,12 @@ def update_evolution_summary(
     iteration,
     candidates,
     val_scores,
+    previous_best,
     propose_time=None,
     bench_time=None,
     wall_time=None,
 ):
-    """Append one JSONL row per candidate to evolution_summary.jsonl."""
-    frontier = json.loads(FRONTIER_VAL.read_text()) if FRONTIER_VAL.exists() else {}
-    pareto = frontier.get("_pareto", [])
-    best_val = pareto[0].get("val_accuracy", 0) if pareto else 0
+    """Record deltas against the frontier score at the start of the iteration."""
 
     with open(EVOLUTION_SUMMARY, "a") as f:
         for i, c in enumerate(candidates):
@@ -238,8 +240,10 @@ def update_evolution_summary(
                 "avg_val": round(avg_val, 1),
                 "axis": c.get("axis", "?"),
                 "hypothesis": c.get("hypothesis", ""),
-                "delta": round(avg_val - best_val, 1) if best_val else None,
-                "outcome": f"{avg_val:.1f}% ({avg_val - best_val:+.1f})"
+                "delta": round(avg_val - previous_best, 1)
+                if previous_best is not None
+                else None,
+                "outcome": f"{avg_val:.1f}% ({avg_val - previous_best:+.1f})"
                 if avg_val > 0
                 else "failed",
             }
@@ -496,7 +500,11 @@ def run_evolve(args):
                 f"  {_red('0 valid')} out of {len(candidates)} candidates, skipping iteration"
             )
             update_evolution_summary(
-                iteration, candidates, {}, propose_time=propose_time
+                iteration,
+                candidates,
+                {},
+                previous_best=best_val,
+                propose_time=propose_time,
             )
             continue
         print(
@@ -554,6 +562,7 @@ def run_evolve(args):
             iteration,
             valid_candidates,
             val_scores,
+            previous_best=best_val,
             propose_time=propose_time,
             bench_time=bench_time,
             wall_time=wall_time,

@@ -23,6 +23,7 @@ if [[ -f "$REPO_DIR/.env" ]]; then
 fi
 
 MODEL="${HARBOR_MODEL:-anthropic/claude-opus-4-6}"
+HARBOR_DATASET="${HARBOR_DATASET:-terminal-bench@2.0}"
 HARBOR_TIMEOUT_SECONDS="${HARBOR_TIMEOUT_SECONDS:-28800}"
 HARBOR_ENVIRONMENT="${HARBOR_ENVIRONMENT:-runloop}"
 
@@ -31,7 +32,9 @@ case "$HARBOR_ENVIRONMENT" in
     *) echo "Unknown HARBOR_ENVIRONMENT '$HARBOR_ENVIRONMENT'. Use: runloop | modal" >&2; exit 1 ;;
 esac
 
-uv run python "$REPO_DIR/meta_harness.py" --validate-agent "$AGENT_IMPORT_PATH"
+if [[ "$AGENT_IMPORT_PATH" == *:* ]]; then
+    uv run --project "$REPO_DIR" python "$REPO_DIR/meta_harness.py" --validate-agent "$AGENT_IMPORT_PATH"
+fi
 
 # 30-task hard subset for cheaper development and debugging loops.
 HARD_TASKS=(
@@ -75,9 +78,9 @@ if [[ "${HARBOR_EXTERNAL_TIMEOUT:-0}" != "1" ]]; then
 fi
 
 CMD=(
-    uv run harbor run
+    uv run --project "$REPO_DIR" harbor run
     --agent "$AGENT_IMPORT_PATH"
-    -d "terminal-bench@2.0"
+    -d "$HARBOR_DATASET"
     -m "$MODEL"
     -e "$HARBOR_ENVIRONMENT"
     -n "$N_CONCURRENT"
@@ -92,7 +95,7 @@ if [[ ${#EXTRA_FLAGS[@]} -gt 0 ]]; then
 fi
 
 if [[ ${#TIMEOUT_CMD[@]} -gt 0 ]]; then
-    "${TIMEOUT_CMD[@]}" "${CMD[@]}"
+    exec "${TIMEOUT_CMD[@]}" "${CMD[@]}"
 else
-    "${CMD[@]}"
+    exec "${CMD[@]}"
 fi

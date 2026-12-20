@@ -228,11 +228,12 @@ def _run_offline_loop(
         return idx, ex, pred, meta, ok, metrics, prompt_info
 
     results = [None] * len(examples)
-    with ThreadPoolExecutor(max_workers=min(max_workers, len(examples))) as exe:
-        futures = {exe.submit(predict_one, i, ex): i for i, ex in enumerate(examples)}
-        for future in as_completed(futures):
-            idx, ex, pred, meta, ok, metrics, prompt_info = future.result()
-            results[idx] = (ex, pred, meta, ok, metrics, prompt_info)
+    if examples:
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(examples))) as exe:
+            futures = {exe.submit(predict_one, i, ex): i for i, ex in enumerate(examples)}
+            for future in as_completed(futures):
+                idx, ex, pred, meta, ok, metrics, prompt_info = future.result()
+                results[idx] = (ex, pred, meta, ok, metrics, prompt_info)
 
     correct = 0
     for idx, (ex, pred, meta, ok, metrics, prompt_info) in enumerate(results):
@@ -498,7 +499,11 @@ def load_memory_system(path: str, llm) -> MemorySystem:
     module = importlib.import_module(f".{module_path}", package="text_classification")
 
     for _, obj in inspect.getmembers(module, inspect.isclass):
-        if issubclass(obj, MemorySystem) and obj is not MemorySystem:
+        if (
+            issubclass(obj, MemorySystem)
+            and obj is not MemorySystem
+            and obj.__module__ == module.__name__
+        ):
             return obj(llm=llm)
 
     raise ValueError(f"No MemorySystem subclass found in {path}")
@@ -645,16 +650,28 @@ if __name__ == "__main__":
         raise ValueError(
             "No model specified. Use --model or set 'models' in config.yaml"
         )
-    # Cloud models (gemini/, openrouter/) don't use api_base
-    _is_cloud = model.startswith(("gemini/", "openrouter/"))
+    # Cloud models don't use a local api_base unless explicitly configured
+    _is_cloud = model.startswith(
+        (
+            "gemini/",
+            "openrouter/",
+            "openai/",
+            "anthropic/",
+            "bedrock/",
+            "vertex_ai/",
+            "xai/",
+            "together_ai/",
+        )
+    )
     if args.api_base:
         api_base = args.api_base
     elif _is_cloud:
         api_base = None
-    elif cfg.get("models"):
-        api_base = cfg["models"][0].get("api_base")
     else:
-        api_base = None
+        matched = next(
+            (m for m in cfg.get("models", []) if m.get("model") == model), None
+        )
+        api_base = matched.get("api_base") if matched else None
     llm = LLM(model=model, api_base=api_base, temperature=args.temperature)
     memory = load_memory_system(path=args.memory, llm=llm)
     memory_name = Path(args.memory).stem

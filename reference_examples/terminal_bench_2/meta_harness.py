@@ -394,11 +394,15 @@ def update_frontier(candidates_results):
 
 
 def update_evolution_summary(
-    iteration, candidates, results, propose_time=None, bench_time=None, metrics=None
+    iteration,
+    candidates,
+    results,
+    previous_best,
+    propose_time=None,
+    bench_time=None,
+    metrics=None,
 ):
-    """Append one JSONL row per candidate."""
-    frontier = json.loads(FRONTIER_VAL.read_text()) if FRONTIER_VAL.exists() else {}
-    best_avg = frontier.get("_best", {}).get("avg_pass_rate", 0)
+    """Record deltas against the frontier score at the start of the iteration."""
     metrics = metrics or {}
 
     with open(EVOLUTION_SUMMARY, "a") as f:
@@ -413,8 +417,10 @@ def update_evolution_summary(
                 "per_task": {k: round(v, 3) for k, v in per_task.items()},
                 "hypothesis": c.get("hypothesis", ""),
                 "changes": c.get("changes", ""),
-                "delta": round(avg - best_avg, 3) if best_avg else None,
-                "outcome": f"{avg:.1%} ({avg - best_avg:+.1%})"
+                "delta": round(avg - previous_best, 3)
+                if previous_best is not None
+                else None,
+                "outcome": f"{avg:.1%} ({avg - previous_best:+.1%})"
                 if avg > 0
                 else "failed",
             }
@@ -516,8 +522,15 @@ def smoke_test(name, import_path, timeout=1800):
         return False
 
     data = json.loads(result_file.read_text())
-    n_errors = data.get("stats", {}).get("n_errors", 0)
-    if n_errors > 0:
+    stats = data.get("stats", {})
+    n_errors = stats.get("n_errored_trials", stats.get("n_errors", 0))
+    if n_errors == 0 and isinstance(stats.get("evals"), dict):
+        n_errors = sum(
+            ev.get("n_errors", 0)
+            for ev in stats["evals"].values()
+            if isinstance(ev, dict)
+        )
+    if n_errors > 0 or stats.get("n_completed_trials", 1) == 0:
         print(
             f"  {_red('smoke FAIL')}: {name} ({n_errors} errors, {_elapsed(elapsed)})"
         )
@@ -540,7 +553,6 @@ def render_task_prompt(iteration, n_trials):
         f"All logs and results for this run are under `{LOGS_DIR}/`.\n"
         f"- `{LOGS_DIR / 'evolution_summary.jsonl'}` — past results\n"
         f"- `{LOGS_DIR / 'frontier_val.json'}` — frontier\n"
-        f"- `{LOGS_DIR / 'reports'}/` — post-eval reports\n"
         f"- Write pending_eval.json to: `{PENDING_EVAL}`"
     )
 
@@ -742,7 +754,11 @@ def run_evolve(args):
                 f"  {_red('0 valid')} out of {len(candidates)} candidates, skipping iteration"
             )
             update_evolution_summary(
-                iteration, candidates, {}, propose_time=propose_time
+                iteration,
+                candidates,
+                {},
+                previous_best=best_avg,
+                propose_time=propose_time,
             )
             continue
         print(f"  {_green(f'{len(valid)} valid')} out of {len(candidates)} candidates")
@@ -837,6 +853,7 @@ def run_evolve(args):
             iteration,
             valid,
             results,
+            previous_best=best_avg,
             propose_time=propose_time,
             bench_time=bench_time,
             metrics=all_metrics,
@@ -862,7 +879,8 @@ def run_evolve(args):
     print(f"\n{_ts()} {_bold('Phase Final: 5-trial eval for frontier agents')}")
     frontier = json.loads(FRONTIER_VAL.read_text()) if FRONTIER_VAL.exists() else {}
     best_agent = frontier.get("_best", {}).get("agent")
-    if best_agent and best_agent != BASELINE_AGENT_NAME:
+    baseline_names = {name for name, _ in BASELINES}
+    if best_agent and best_agent not in baseline_names and EVOLUTION_SUMMARY.exists():
         import_path = None
         for line in EVOLUTION_SUMMARY.read_text().strip().split("\n"):
             if not line.strip():
