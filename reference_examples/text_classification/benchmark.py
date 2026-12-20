@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import json
+import math
 import os
 import random
 import re
@@ -209,6 +210,10 @@ def load_results(base_dir: Path, filename: str = "val.json") -> dict:
         if any(seed not in by_seed for seed in required_seeds):
             continue
         seed_results = [by_seed[seed] for seed in required_seeds]
+        # A required seed with no evaluated examples is not a completed result.
+        # In contrast, zero correct out of a positive total is a valid score.
+        if any("total" in data and data["total"] == 0 for data in seed_results):
+            continue
         aggregate = dict(seed_results[0])
         aggregate.pop("seed", None)
         aggregate["seeds"] = required_seeds
@@ -309,6 +314,23 @@ def _inner_loop_command() -> list[str]:
     ]
 
 
+def valid_accuracy(data):
+    """Return an admissible accuracy or None; bool, NaN and infinities are invalid."""
+    value = data.get("accuracy") if isinstance(data, dict) else None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value if math.isfinite(value) and 0 <= value <= 1 else None
+
+
+def comparison_score(results, model, memory, datasets):
+    """Return (mean percent or None, valid dataset count) for one model/system."""
+    values = [valid_accuracy(results.get((model, ds, memory))) for ds in datasets]
+    count = sum(value is not None for value in values)
+    if not datasets or count != len(datasets):
+        return None, count
+    return sum(values) * 100 / len(values), count
+
+
 def print_results(results: dict, metric_label: str = "val", pareto_only: bool = False):
     """Print one table per model: memory systems as rows, datasets as columns, sorted by avg."""
     if not results:
@@ -336,7 +358,7 @@ def print_results(results: dict, metric_label: str = "val", pareto_only: bool = 
             for ds in DATASETS:
                 data = results.get((model_name, ds, mem))
                 if data:
-                    acc = data.get("accuracy")
+                    acc = valid_accuracy(data)
                     ctx_tokens.append(data.get("memory_context_chars", 0))
                     if acc is not None:
                         cells.append(f"{acc * 100:.1f}")
@@ -346,8 +368,8 @@ def print_results(results: dict, metric_label: str = "val", pareto_only: bool = 
                 else:
                     cells.append("-")
                     ctx_tokens.append(0)
-            n_ds = len(DATASETS)
-            avg_acc = sum(accs) / n_ds
+            score, coverage = comparison_score(results, model_name, mem, DATASETS)
+            avg_acc = score if score is not None else -1.0
             rows.append((avg_acc, mem.replace("_memory", ""), cells, ctx_tokens))
 
         rows.sort(key=lambda x: x[0])
@@ -357,7 +379,8 @@ def print_results(results: dict, metric_label: str = "val", pareto_only: bool = 
         for avg_acc, mem, cells, ctx_tokens in rows:
             non_zero = [ct for ct in ctx_tokens if ct > 10]
             avg_ctx = int(sum(non_zero) / len(non_zero)) if non_zero else 0
-            pareto_points.append((mem, avg_acc, avg_ctx))
+            if avg_acc >= 0:
+                pareto_points.append((mem, avg_acc, avg_ctx))
         pareto_set = {name for name, _, _ in compute_pareto_frontier(pareto_points)}
 
         short_names = [ds_short.get(d, d[:8]) for d in DATASETS]
@@ -365,7 +388,7 @@ def print_results(results: dict, metric_label: str = "val", pareto_only: bool = 
         header = (
             f"{'memory':<28}"
             + "".join(f"{d:>{col_w}}" for d in short_names)
-            + f"{'avg':>7}{'ctx_len':>10}"
+            + f"{'avg':>7}{'coverage':>10}{'ctx_len':>10}"
         )
         print(header)
         print("-" * len(header))
@@ -380,10 +403,12 @@ def print_results(results: dict, metric_label: str = "val", pareto_only: bool = 
             ctx_str = f"{avg_ctx:,}" if avg_ctx > 0 else "-"
             marker = " *" if mem in pareto_set else ""
             display_mem = f"{mem}{marker}"
+            avg_str = f"{avg_acc:.1f}" if avg_acc >= 0 else "-"
+            coverage_str = f"{sum(c != '-' for c in cells)}/{len(DATASETS)}"
             print(
                 f"{display_mem:<28}"
                 + "".join(f"{c:>{col_w}}" for c in cells)
-                + f"{avg_acc:>7.1f}{ctx_str:>10}"
+                + f"{avg_str:>7}{coverage_str:>10}{ctx_str:>10}"
             )
 
         def print_ref_row(method, ctx_chars):
@@ -401,7 +426,7 @@ def print_results(results: dict, metric_label: str = "val", pareto_only: bool = 
             print(
                 f"{'[ref] ' + method:<28}"
                 + "".join(f"{c:>{col_w}}" for c in ref_cells)
-                + f"{avg_ref:>7.1f}{len_str:>10}"
+                + f"{avg_ref:>7.1f}{'-':>10}{len_str:>10}"
             )
 
         # Group 1: No memory
@@ -633,10 +658,18 @@ def print_frontier(
             print(f"No results for model: {model_filter}")
             return
 
-    # Compute best system per dataset
+    models = {model for model, _, _ in results}
+    if len(models) > 1:
+        print("Multiple models present; specify --model to compute a frontier.")
+        return
+
+    # Compute best system per dataset (single-dataset comparisons remain visible).
     by_dataset = defaultdict(list)
     for (model, dataset, memory), data in results.items():
-        acc = (data.get("accuracy") or 0) * 100
+        accuracy = valid_accuracy(data)
+        if accuracy is None:
+            continue
+        acc = accuracy * 100
         ctx_len = data.get("memory_context_chars", 0)
         by_dataset[dataset].append(
             {"memory": memory, "accuracy": acc, "ctx_len": ctx_len}
@@ -672,20 +705,18 @@ def print_frontier(
         else:
             print(f"  {dataset}: (no results)")
 
-    # Aggregate Pareto frontier
-    by_memory = defaultdict(lambda: {"accs": [], "ctx_lens": []})
-    for (model, dataset, memory), data in results.items():
-        acc = (data.get("accuracy") or 0) * 100
-        ctx_len = data.get("memory_context_chars", 0)
-        by_memory[memory]["accs"].append(acc)
-        by_memory[memory]["ctx_lens"].append(ctx_len)
-
+    # Aggregate comparisons require every configured dataset for the same model.
     points = []
-    for mem, stats in by_memory.items():
-        avg_acc = sum(stats["accs"]) / len(stats["accs"])
-        non_zero = [t for t in stats["ctx_lens"] if t > 0]
+    model = next(iter(models))
+    for mem in sorted({memory for _, _, memory in results}):
+        score, coverage = comparison_score(results, model, mem, DATASETS)
+        if score is None:
+            print(f"  {mem}: excluded from aggregate frontier ({coverage}/{len(DATASETS)} datasets)")
+            continue
+        ctx_lens = [results[(model, ds, mem)].get("memory_context_chars", 0) for ds in DATASETS]
+        non_zero = [t for t in ctx_lens if t > 0]
         avg_len = int(sum(non_zero) / len(non_zero)) if non_zero else 0
-        points.append((mem, avg_acc, avg_len))
+        points.append((mem, score, avg_len))
 
     pareto = compute_pareto_frontier(points)
     print(f"\nPARETO FRONTIER [{metric}] (accuracy vs context length):")
