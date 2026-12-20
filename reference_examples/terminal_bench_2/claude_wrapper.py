@@ -9,6 +9,7 @@ import json
 import os
 import queue
 import re
+import signal
 import subprocess
 import threading
 import time
@@ -595,6 +596,7 @@ def run(
             text=True,
             cwd=cwd,
             env=env,
+            start_new_session=(os.name == "posix"),
         )
         deadline = start + timeout_seconds if timeout_seconds else None
         q = queue.Queue()
@@ -613,7 +615,13 @@ def run(
 
         while True:
             if deadline and time.time() > deadline:
-                proc.kill()
+                try:
+                    if os.name == "posix":
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    else:
+                        proc.kill()
+                except ProcessLookupError:
+                    pass
                 stderr_lines.append(
                     f"\nProcess timed out after {timeout_seconds} seconds."
                 )
@@ -623,7 +631,11 @@ def run(
             try:
                 stream_name, line = q.get(timeout=0.1)
             except queue.Empty:
-                if proc.poll() is not None:
+                if (
+                    proc.poll() is not None
+                    and not stdout_thread.is_alive()
+                    and not stderr_thread.is_alive()
+                ):
                     break
                 continue
 

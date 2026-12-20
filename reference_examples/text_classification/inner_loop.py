@@ -228,11 +228,12 @@ def _run_offline_loop(
         return idx, ex, pred, meta, ok, metrics, prompt_info
 
     results = [None] * len(examples)
-    with ThreadPoolExecutor(max_workers=min(max_workers, len(examples))) as exe:
-        futures = {exe.submit(predict_one, i, ex): i for i, ex in enumerate(examples)}
-        for future in as_completed(futures):
-            idx, ex, pred, meta, ok, metrics, prompt_info = future.result()
-            results[idx] = (ex, pred, meta, ok, metrics, prompt_info)
+    if examples:
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(examples))) as exe:
+            futures = {exe.submit(predict_one, i, ex): i for i, ex in enumerate(examples)}
+            for future in as_completed(futures):
+                idx, ex, pred, meta, ok, metrics, prompt_info = future.result()
+                results[idx] = (ex, pred, meta, ok, metrics, prompt_info)
 
     correct = 0
     for idx, (ex, pred, meta, ok, metrics, prompt_info) in enumerate(results):
