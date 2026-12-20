@@ -21,7 +21,7 @@ from pathlib import Path
 import yaml
 
 import claude_wrapper
-from benchmark import get_model_short_name, load_results
+from benchmark import comparison_score, get_model_short_name, load_results
 
 EVOLVE_DIR = Path(__file__).parent
 CONFIG_PATH = EVOLVE_DIR / "config.yaml"
@@ -231,17 +231,17 @@ def update_evolution_summary(
     with open(EVOLUTION_SUMMARY, "a") as f:
         for i, c in enumerate(candidates):
             name = c["name"]
-            avg_val = val_scores.get(name, 0)
+            avg_val = val_scores.get(name)
             row = {
                 "iteration": iteration,
                 "system": name,
-                "avg_val": round(avg_val, 1),
+                "avg_val": round(avg_val, 1) if avg_val is not None else None,
                 "axis": c.get("axis", "?"),
                 "hypothesis": c.get("hypothesis", ""),
-                "delta": round(avg_val - best_val, 1) if best_val else None,
-                "outcome": f"{avg_val:.1f}% ({avg_val - best_val:+.1f})"
-                if avg_val > 0
-                else "failed",
+                "delta": round(avg_val - best_val, 1) if avg_val is not None and pareto else None,
+                "outcome": (f"{avg_val:.1f}% ({avg_val - best_val:+.1f})"
+                            if avg_val is not None and pareto else
+                            f"{avg_val:.1f}%" if avg_val is not None else "unscored"),
             }
             if "components" in c:
                 row["components"] = c["components"]
@@ -427,18 +427,14 @@ def run_evolve(args):
 
         run_benchmark(["--frontier", "--model", model_short])
 
-        # Show baseline results
+        # Exclude baselines lacking complete dataset coverage from aggregate scores.
         results = load_results(LOGS_DIR, "val.json")
         for bl in baselines:
-            accs = [
-                results[k]["accuracy"] * 100
-                for ds in datasets
-                for k in [(model_short, ds, bl)]
-                if k in results and results[k].get("accuracy") is not None
-            ]
-            if accs:
-                avg = sum(accs) / len(accs)
-                print(f"    {_bold(bl)}: avg_val={_pct(avg)}")
+            score, coverage = comparison_score(results, model_short, bl, datasets)
+            if score is None:
+                print(f"    {bl}: excluded ({coverage}/{len(datasets)} datasets)")
+                continue
+            print(f"    {_bold(bl)}: avg_val={_pct(score)}")
 
     # ── Phase 1..N: Evolution ──────────────────────────────────
     start_iteration = count_iterations_from_summary() + 1
@@ -531,13 +527,11 @@ def run_evolve(args):
         results = load_results(LOGS_DIR, "val.json")
         for c in valid_candidates:
             name = c["name"]
-            accs = [
-                results[k]["accuracy"] * 100
-                for ds in datasets
-                for k in [(model_short, ds, name)]
-                if k in results and results[k].get("accuracy") is not None
-            ]
-            val_scores[name] = sum(accs) / len(accs) if accs else 0
+            score, coverage = comparison_score(results, model_short, name, datasets)
+            if score is None:
+                print(f"    {name}: excluded ({coverage}/{len(datasets)} datasets)")
+                continue
+            val_scores[name] = score
             delta = val_scores[name] - (best_val * 100 if best_val <= 1 else best_val)
             delta_str = f"{delta:+.1f}"
             delta_colored = (
