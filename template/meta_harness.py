@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
@@ -48,6 +49,42 @@ def _write_traces(path: Path, traces: list[dict[str, Any]]) -> None:
     with path.open("w", encoding="utf-8") as fh:
         for row in traces:
             fh.write(json.dumps(row) + "\n")
+
+
+def _next_iteration_index(work_dir: Path) -> int:
+    max_idx = 0
+    iterations_dir = work_dir / "iterations"
+    if iterations_dir.exists():
+        for entry in iterations_dir.iterdir():
+            match = re.fullmatch(r"iter_(\d+)", entry.name)
+            if match:
+                max_idx = max(max_idx, int(match.group(1)))
+
+    candidates_dir = work_dir / "candidates"
+    if candidates_dir.exists():
+        for entry in candidates_dir.iterdir():
+            match = re.fullmatch(r"candidate_(\d+)\.py", entry.name)
+            if match:
+                max_idx = max(max_idx, int(match.group(1)))
+
+    for row in _load_frontier(work_dir / "frontier_val.json"):
+        if isinstance(row.get("iteration"), int):
+            max_idx = max(max_idx, row["iteration"])
+
+    summary_path = work_dir / "evolution_summary.jsonl"
+    if summary_path.exists():
+        for line in summary_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(row.get("iteration"), int):
+                max_idx = max(max_idx, row["iteration"])
+
+    return max_idx + 1
 
 
 def _build_proposer_prompt(work_dir: Path, iteration: int, next_candidate: str) -> str:
@@ -154,7 +191,8 @@ def run_loop(
         iter0.mkdir(parents=True, exist_ok=True)
         records.append(_evaluate_and_record(work_dir, baseline_dst, iter0, 0, "baseline"))
 
-    for idx in range(1, iterations + 1):
+    start_idx = _next_iteration_index(work_dir)
+    for idx in range(start_idx, start_idx + iterations):
         iter_dir = work_dir / "iterations" / f"iter_{idx:03d}"
         iter_dir.mkdir(parents=True, exist_ok=True)
         next_candidate = f"candidate_{idx:03d}.py"

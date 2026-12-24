@@ -63,8 +63,9 @@ def evaluate_candidate(candidate_path: Path) -> dict[str, Any]:
     passed = 0
     traces: list[dict[str, Any]] = []
     for task in tasks:
+        task_input = {k: v for k, v in task.items() if k != "label"}
         try:
-            prediction = str(harness.predict(task))
+            prediction = str(harness.predict(task_input))
             error = None
         except Exception as exc:
             prediction = ""

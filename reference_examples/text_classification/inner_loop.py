@@ -650,26 +650,11 @@ if __name__ == "__main__":
         raise ValueError(
             "No model specified. Use --model or set 'models' in config.yaml"
         )
-    # Cloud models don't use a local api_base unless explicitly configured
-    _is_cloud = model.startswith(
-        (
-            "gemini/",
-            "openrouter/",
-            "openai/",
-            "anthropic/",
-            "bedrock/",
-            "vertex_ai/",
-            "xai/",
-            "together_ai/",
-        )
-    )
     if args.api_base:
         api_base = args.api_base
-    elif _is_cloud:
-        api_base = None
     else:
         matched = next(
-            (m for m in cfg.get("models", []) if m.get("model") == model), None
+            (m for m in (cfg.get("models") or []) if m.get("model") == model), None
         )
         api_base = matched.get("api_base") if matched else None
     llm = LLM(model=model, api_base=api_base, temperature=args.temperature)
