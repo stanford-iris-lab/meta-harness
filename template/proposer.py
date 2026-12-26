@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import signal
 import subprocess
+import threading
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -43,6 +45,36 @@ class Proposer(Protocol):
     ) -> ProposerResult: ...
 
 
+def _read_stream(stream, chunks: list[bytes], done: threading.Event) -> None:
+    try:
+        while True:
+            chunk = stream.read1(4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    except (OSError, ValueError):
+        pass
+    finally:
+        done.set()
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+def _write_stdin(stream, data: bytes) -> None:
+    try:
+        stream.write(data)
+        stream.flush()
+    except OSError:
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
 def _run_subprocess(
     backend: str,
     command: list[str],
@@ -59,25 +91,79 @@ def _run_subprocess(
     timed_out = False
     proc = subprocess.Popen(
         command,
-        cwd=str(cwd),
+        cwd=os.path.abspath(cwd),
         stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
+        start_new_session=(os.name == "posix"),
     )
+    stdout_chunks: list[bytes] = []
+    stderr_chunks: list[bytes] = []
+    stdout_done = threading.Event()
+    stderr_done = threading.Event()
+
     try:
-        stdout, stderr = proc.communicate(input=stdin_text, timeout=timeout_seconds)
-        exit_code = proc.returncode
-    except subprocess.TimeoutExpired:
-        timed_out = True
+        stdout_thread = threading.Thread(
+            target=_read_stream,
+            args=(proc.stdout, stdout_chunks, stdout_done),
+            daemon=True,
+        )
+        stderr_thread = threading.Thread(
+            target=_read_stream,
+            args=(proc.stderr, stderr_chunks, stderr_done),
+            daemon=True,
+        )
+        stdout_thread.start()
+        stderr_thread.start()
+
+        if stdin_text is not None and proc.stdin is not None:
+            threading.Thread(
+                target=_write_stdin,
+                args=(proc.stdin, stdin_text.encode("utf-8")),
+                daemon=True,
+            ).start()
+
+        deadline = start + timeout_seconds
+        while True:
+            returncode = proc.poll()
+            if returncode is not None:
+                exit_code = returncode
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                _terminate_process_group(proc)
+                exit_code = -1
+                break
+            time.sleep(min(0.05, remaining))
+
+        # Wait briefly for pipes to reach EOF; if a descendant still holds them open,
+        # clean up the process group without hanging.
+        drain_deadline = time.monotonic() + 0.2
+        while not (stdout_done.is_set() and stderr_done.is_set()):
+            remaining = drain_deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.02, remaining))
+
+        if not (stdout_done.is_set() and stderr_done.is_set()):
+            _terminate_process_group(proc)
+            post_kill_deadline = time.monotonic() + 0.2
+            while not (stdout_done.is_set() and stderr_done.is_set()):
+                remaining = post_kill_deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(0.02, remaining))
+    except BaseException:
         _terminate_process_group(proc)
-        stdout, stderr = proc.communicate()
-        exit_code = -1
+        raise
+
+    stdout = b"".join(list(stdout_chunks)).decode("utf-8", errors="replace").replace("\r\n", "\n")
+    stderr = b"".join(list(stderr_chunks)).decode("utf-8", errors="replace").replace("\r\n", "\n")
 
     duration = round(time.monotonic() - start, 3)
-    (log_dir / "stdout.txt").write_text(stdout or "", encoding="utf-8")
-    (log_dir / "stderr.txt").write_text(stderr or "", encoding="utf-8")
+    (log_dir / "stdout.txt").write_text(stdout, encoding="utf-8")
+    (log_dir / "stderr.txt").write_text(stderr, encoding="utf-8")
 
     log_path = log_dir / "proposer_log.json"
     result = ProposerResult(
@@ -86,27 +172,56 @@ def _run_subprocess(
         exit_code=exit_code,
         timed_out=timed_out,
         duration_seconds=duration,
-        stdout=stdout or "",
-        stderr=stderr or "",
+        stdout=stdout,
+        stderr=stderr,
         log_path=str(log_path),
     )
     log_path.write_text(json.dumps(asdict(result), indent=2), encoding="utf-8")
     return result
 
 
-def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
+def _terminate_process_group(
+    proc: subprocess.Popen[bytes], grace_seconds: float = 0.5
+) -> None:
     if os.name == "posix":
+        pgid = proc.pid
         try:
-            pgid = os.getpgid(proc.pid)
             os.killpg(pgid, signal.SIGTERM)
-            try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                os.killpg(pgid, signal.SIGKILL)
         except ProcessLookupError:
+            proc.poll()
+            return
+        except PermissionError:
             pass
+
+        alive = True
+        try:
+            deadline = time.monotonic() + grace_seconds
+            while time.monotonic() < deadline:
+                proc.poll()
+                try:
+                    os.killpg(pgid, 0)
+                except ProcessLookupError:
+                    alive = False
+                    return
+                except PermissionError:
+                    break
+                time.sleep(0.02)
+        finally:
+            if alive:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
     else:
         proc.kill()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 class ClaudeProposer:
@@ -164,7 +279,7 @@ class CodexProposer:
         self.extra_args = list(extra_args or [])
 
     def build_command(self, prompt: str, cwd: Path) -> list[str]:
-        cmd = ["codex", "exec", "--cd", str(cwd)]
+        cmd = ["codex", "exec", "--cd", os.path.abspath(cwd)]
         if self.model:
             cmd.extend(["-m", self.model])
         cmd.extend(self.extra_args)
@@ -281,9 +396,10 @@ class CommandProposer:
             raise ValueError("command_template must not be empty")
 
     def build_command(self, prompt: str, cwd: Path) -> tuple[list[str], str | None]:
+        resolved_cwd = os.path.abspath(cwd)
         has_prompt = any("{prompt}" in tok for tok in self.template)
         cmd = [
-            tok.replace("{prompt}", prompt).replace("{cwd}", str(cwd))
+            tok.replace("{prompt}", prompt).replace("{cwd}", resolved_cwd)
             for tok in self.template
         ]
         return cmd, None if has_prompt else prompt
@@ -333,7 +449,7 @@ class MockProposer:
         if self.handler is not None:
             stdout = self.handler(prompt, cwd, self.calls)
         else:
-            stdout = self._default_propose(cwd, self.calls)
+            stdout = self._default_propose(cwd, self.calls, prompt)
 
         (log_dir / "stdout.txt").write_text(stdout, encoding="utf-8")
         (log_dir / "stderr.txt").write_text("", encoding="utf-8")
@@ -352,11 +468,18 @@ class MockProposer:
         return result
 
     @staticmethod
-    def _default_propose(cwd: Path, call_index: int) -> str:
+    def _default_propose(cwd: Path, call_index: int, prompt: str = "") -> str:
         candidates_dir = cwd / "candidates"
         candidates_dir.mkdir(parents=True, exist_ok=True)
-        target = candidates_dir / f"candidate_{call_index:03d}.py"
-        if call_index == 1:
+        match = re.search(r"candidates/(candidate_(\d+)\.py)", prompt)
+        if match:
+            filename = match.group(1)
+            candidate_num = int(match.group(2))
+        else:
+            filename = f"candidate_{call_index:03d}.py"
+            candidate_num = call_index
+        target = candidates_dir / filename
+        if candidate_num == 1:
             code = '''"""Mock candidate 1: adds keyword matching for billing and shipping."""
 
 

@@ -503,6 +503,49 @@ def _enqueue_lines(pipe, q, stream_name):
         pipe.close()
 
 
+def _terminate_process_group(proc, grace_seconds=0.5):
+    """Terminate a subprocess and its entire process group."""
+    if os.name == "posix":
+        pgid = proc.pid
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            proc.poll()
+            return
+        except PermissionError:
+            pass
+
+        alive = True
+        try:
+            deadline = time.monotonic() + grace_seconds
+            while time.monotonic() < deadline:
+                proc.poll()
+                try:
+                    os.killpg(pgid, 0)
+                except ProcessLookupError:
+                    alive = False
+                    return
+                except PermissionError:
+                    break
+                time.sleep(0.02)
+        finally:
+            if alive:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+    else:
+        proc.kill()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+
+
 def run(
     prompt,
     model="sonnet",
@@ -598,69 +641,85 @@ def run(
             env=env,
             start_new_session=(os.name == "posix"),
         )
-        deadline = start + timeout_seconds if timeout_seconds else None
-        q = queue.Queue()
-        stdout_thread = threading.Thread(
-            target=_enqueue_lines,
-            args=(proc.stdout, q, "stdout"),
-            daemon=True,
-        )
-        stderr_thread = threading.Thread(
-            target=_enqueue_lines,
-            args=(proc.stderr, q, "stderr"),
-            daemon=True,
-        )
-        stdout_thread.start()
-        stderr_thread.start()
+        try:
+            deadline = start + timeout_seconds if timeout_seconds else None
+            q = queue.Queue()
+            stdout_thread = threading.Thread(
+                target=_enqueue_lines,
+                args=(proc.stdout, q, "stdout"),
+                daemon=True,
+            )
+            stderr_thread = threading.Thread(
+                target=_enqueue_lines,
+                args=(proc.stderr, q, "stderr"),
+                daemon=True,
+            )
+            stdout_thread.start()
+            stderr_thread.start()
 
-        while True:
-            if deadline and time.time() > deadline:
-                try:
-                    if os.name == "posix":
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    else:
-                        proc.kill()
-                except ProcessLookupError:
-                    pass
-                stderr_lines.append(
-                    f"\nProcess timed out after {timeout_seconds} seconds."
-                )
-                exit_code = 124
-                break
+            exited_at = None
+            post_exit_drain_seconds = 0.5
 
-            try:
-                stream_name, line = q.get(timeout=0.1)
-            except queue.Empty:
-                if (
-                    proc.poll() is not None
-                    and not stdout_thread.is_alive()
-                    and not stderr_thread.is_alive()
-                ):
+            while True:
+                if proc.poll() is not None:
+                    if exited_at is None:
+                        exited_at = time.monotonic()
+                elif deadline and time.time() > deadline:
+                    _terminate_process_group(proc)
+                    stderr_lines.append(
+                        f"\nProcess timed out after {timeout_seconds} seconds."
+                    )
+                    exit_code = 124
                     break
-                continue
 
-            if stream_name == "stdout":
-                stdout_lines.append(line)
-                if on_event:
-                    try:
-                        event = json.loads(line)
-                        # Track tool calls for progress counter
-                        if event.get("type") == "assistant":
-                            for block in event.get("message", {}).get("content", []):
-                                if (
-                                    isinstance(block, dict)
-                                    and block.get("type") == "tool_use"
+                try:
+                    stream_name, line = q.get(timeout=0.1)
+                except queue.Empty:
+                    if exited_at is not None:
+                        if (
+                            not stdout_thread.is_alive()
+                            and not stderr_thread.is_alive()
+                        ):
+                            break
+                        if time.monotonic() - exited_at >= post_exit_drain_seconds:
+                            _terminate_process_group(proc)
+                            break
+                    continue
+
+                if stream_name == "stdout":
+                    stdout_lines.append(line)
+                    if on_event:
+                        try:
+                            event = json.loads(line)
+                            # Track tool calls for progress counter
+                            if event.get("type") == "assistant":
+                                for block in event.get("message", {}).get(
+                                    "content", []
                                 ):
-                                    _live_tool_calls.append(block)
-                        on_event(event, _live_tool_calls)
-                    except (json.JSONDecodeError, ValueError):
-                        pass
-            else:
-                stderr_lines.append(line)
+                                    if (
+                                        isinstance(block, dict)
+                                        and block.get("type") == "tool_use"
+                                    ):
+                                        _live_tool_calls.append(block)
+                            on_event(event, _live_tool_calls)
+                        except (json.JSONDecodeError, ValueError):
+                            pass
+                else:
+                    stderr_lines.append(line)
 
-        proc.wait()
-        if exit_code == 0:
-            exit_code = proc.returncode
+                if (
+                    exited_at is not None
+                    and time.monotonic() - exited_at >= post_exit_drain_seconds * 4
+                ):
+                    _terminate_process_group(proc)
+                    break
+
+            proc.wait()
+            if exit_code == 0:
+                exit_code = proc.returncode
+        except BaseException:
+            _terminate_process_group(proc)
+            raise
     except FileNotFoundError as e:
         stderr_lines = [str(e)]
         exit_code = 127
